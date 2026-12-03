@@ -167,13 +167,22 @@ def test_daily_bin_crossing_can_outperform_max_rate_greedy():
         injection_thresholds=(0.5, 1.0),
         injection_rates=(1.0, 0.1),
     )
-    minimum, maximum = FeasibleSchedule._monthly_reachable_bounds(
-        40.0, storage=storage, days=2
+    storage._current_inventory = 40.0
+    calendar = (2, 4)
+    viable = FeasibleSchedule.precompute_reachable_inventories(
+        storage, calendar
+    )
+    schedule = FeasibleSchedule.from_action(
+        np.array([1.0, -1.0]),
+        storage=storage,
+        current_step=0,
+        reachable_inventories=viable,
+        days_per_month=calendar,
     )
 
     # Greedy daily injection gives 40 -> 60 -> 62; 40 -> 49 -> 69 works.
-    assert minimum == 0.0
-    assert maximum >= 69.0
+    assert 40.0 + schedule.flows[0] >= 69.0
+    assert 40.0 + sum(schedule.flows) == pytest.approx(0.0)
 
 
 def test_decoder_empties_by_deadline_without_mutating_storage():

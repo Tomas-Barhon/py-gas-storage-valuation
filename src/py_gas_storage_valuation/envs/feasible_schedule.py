@@ -9,13 +9,11 @@ from typing import Self
 
 import numpy as np
 
-from py_gas_storage_valuation.data.storage import (
-    GasStorage,
-    StorageOperatingRights,
-)
+from py_gas_storage_valuation.data.storage import GasStorage
 
 type InventoryIntervals = tuple[tuple[float, float], ...]
 type ReachableInventories = tuple[InventoryIntervals, ...]
+type DailyBins = tuple[tuple[float, float, float], ...]
 type RightsConfiguration = tuple[
     float,
     float,
@@ -53,6 +51,31 @@ class FeasibleSchedule:
 
     flows: np.ndarray
 
+    @staticmethod
+    def _configuration(storage: GasStorage) -> RightsConfiguration:
+        """Snapshot rights values for cache keys and directional bins."""
+        rights = storage._operating_rights
+        return (
+            float(rights.max_injection_mwh_per_day),
+            float(rights.max_withdrawal_mwh_per_day),
+            tuple(map(float, rights.injection_bin_upper_thresholds)),
+            tuple(map(float, rights.withdrawal_bin_upper_thresholds)),
+            tuple(map(float, rights.injection_rates)),
+            tuple(map(float, rights.withdrawal_rates)),
+        )
+
+    @staticmethod
+    def _validate_calendar_and_capacity(
+        capacity: float, days_per_month: tuple[int, ...]
+    ) -> None:
+        """Check shared schedule inputs."""
+        if not days_per_month or any(
+            not isinstance(days, int) or days <= 0 for days in days_per_month
+        ):
+            raise ValueError("Each month must have a positive number of days.")
+        if not isfinite(capacity) or capacity <= 0:
+            raise ValueError("Storage capacity must be positive and finite.")
+
     @classmethod
     def precompute_reachable_inventories(
         cls,
@@ -65,23 +88,11 @@ class FeasibleSchedule:
         ``result[horizon]`` is exactly zero. Equal rights and calendars share
         a cached result across environments in the same process.
         """
-        if not days_per_month or any(
-            not isinstance(days, int) or days <= 0 for days in days_per_month
-        ):
-            raise ValueError("Each month must have a positive number of days.")
-        if not isfinite(storage.capacity) or storage.capacity <= 0:
-            raise ValueError("Storage capacity must be positive and finite.")
-        rights = storage._operating_rights
-        configuration: RightsConfiguration = (
-            float(rights.max_injection_mwh_per_day),
-            float(rights.max_withdrawal_mwh_per_day),
-            tuple(map(float, rights.injection_bin_upper_thresholds)),
-            tuple(map(float, rights.withdrawal_bin_upper_thresholds)),
-            tuple(map(float, rights.injection_rates)),
-            tuple(map(float, rights.withdrawal_rates)),
-        )
+        cls._validate_calendar_and_capacity(storage.capacity, days_per_month)
         return cls._cached_reachable_inventories(
-            float(storage.capacity), configuration, tuple(days_per_month)
+            float(storage.capacity),
+            cls._configuration(storage),
+            tuple(days_per_month),
         )
 
     @staticmethod
@@ -92,79 +103,70 @@ class FeasibleSchedule:
         days_per_month: tuple[int, ...],
     ) -> ReachableInventories:
         """Compute backward sets once per immutable storage configuration."""
-        injection, withdrawal, injection_bins, withdrawal_bins, ir, wr = (
-            configuration
+        injection_bins, withdrawal_bins = FeasibleSchedule._directional_bins(
+            capacity, configuration
         )
-        rights = StorageOperatingRights(
-            max_injection_mwh_per_day=injection,
-            max_withdrawal_mwh_per_day=withdrawal,
-            injection_bin_upper_thresholds=np.array(injection_bins),
-            withdrawal_bin_upper_thresholds=np.array(withdrawal_bins),
-            injection_rates=np.array(ir),
-            withdrawal_rates=np.array(wr),
-        )
-        storage = GasStorage(capacity, rights)
         horizon = len(days_per_month)
         reachable: list[InventoryIntervals] = [()] * (horizon + 1)
         reachable[horizon] = ((0.0, 0.0),)
         for month in range(horizon - 1, -1, -1):
             reachable[month] = FeasibleSchedule._month_predecessors(
                 reachable[month + 1],
-                storage=storage,
+                injection_bins=injection_bins,
+                withdrawal_bins=withdrawal_bins,
                 days=days_per_month[month],
             )
         return tuple(reachable)
 
     @staticmethod
     def _bins(
-        storage: GasStorage, *, injection: bool
-    ) -> tuple[tuple[float, float, float], ...]:
+        capacity: float,
+        thresholds: tuple[float, ...],
+        rates: tuple[float, ...],
+        nominal: float,
+    ) -> DailyBins:
         """Return daily MWh limits using the rights' exact bin convention."""
-        rights = storage._operating_rights
-        thresholds = (
-            rights.injection_bin_upper_thresholds
-            if injection
-            else rights.withdrawal_bin_upper_thresholds
-        )
-        rates = (
-            rights.injection_rates if injection else rights.withdrawal_rates
-        )
-        nominal = (
-            rights.max_injection_mwh_per_day
-            if injection
-            else rights.max_withdrawal_mwh_per_day
-        )
         bins: list[tuple[float, float, float]] = []
         lower = 0.0
         for index, (threshold, rate) in enumerate(
             zip(thresholds, rates, strict=True)
         ):
-            boundary = float(threshold) * storage.capacity
+            boundary = threshold * capacity
             if index < len(thresholds) - 1:
                 # Match daily_limits' rounded inventory / capacity comparison.
-                while boundary / storage.capacity < threshold:
+                while boundary / capacity < threshold:
                     boundary = nextafter(boundary, float("inf"))
                 previous = nextafter(boundary, float("-inf"))
-                while (
-                    previous >= 0 and previous / storage.capacity >= threshold
-                ):
+                while previous >= 0 and previous / capacity >= threshold:
                     boundary = previous
                     previous = nextafter(boundary, float("-inf"))
             upper = (
-                storage.capacity
+                capacity
                 if index == len(thresholds) - 1
                 else nextafter(boundary, float("-inf"))
             )
             if lower <= upper:
-                bins.append((lower, upper, float(rate) * nominal))
+                bins.append((lower, upper, rate * nominal))
             lower = boundary
         return tuple(bins)
+
+    @classmethod
+    def _directional_bins(
+        cls, capacity: float, configuration: RightsConfiguration
+    ) -> tuple[DailyBins, DailyBins]:
+        injection, withdrawal, injection_edges, withdrawal_edges, ir, wr = (
+            configuration
+        )
+        return (
+            cls._bins(capacity, injection_edges, ir, injection),
+            cls._bins(capacity, withdrawal_edges, wr, withdrawal),
+        )
 
     @staticmethod
     def _daily_predecessors(
         target: InventoryIntervals,
         *,
-        bins: tuple[tuple[float, float, float], ...],
+        bins: DailyBins,
         injection: bool,
     ) -> InventoryIntervals:
         """Find starting inventories that can reach the target in one day."""
@@ -185,7 +187,7 @@ class FeasibleSchedule:
     def _daily_successors(
         start: InventoryIntervals,
         *,
-        bins: tuple[tuple[float, float, float], ...],
+        bins: DailyBins,
         capacity: float,
         injection: bool,
     ) -> InventoryIntervals:
@@ -209,14 +211,17 @@ class FeasibleSchedule:
         cls,
         target: InventoryIntervals,
         *,
-        storage: GasStorage,
+        injection_bins: DailyBins,
+        withdrawal_bins: DailyBins,
         days: int,
     ) -> InventoryIntervals:
         """Find month starts reaching target without reversing flow."""
         predecessors = []
-        for injection in (True, False):
+        for bins, injection in (
+            (injection_bins, True),
+            (withdrawal_bins, False),
+        ):
             current = target
-            bins = cls._bins(storage, injection=injection)
             for _ in range(days):
                 current = cls._daily_predecessors(
                     current, bins=bins, injection=injection
@@ -225,41 +230,31 @@ class FeasibleSchedule:
         return _merge_intervals(predecessors)
 
     @classmethod
-    def _monthly_reachable_bounds(
-        cls,
-        inventory: float,
-        *,
-        storage: GasStorage,
-        days: int,
-    ) -> tuple[float, float]:
-        """Return extreme month-end inventories under daily dispatch."""
-        attainable = cls._monthly_reachable_intervals(
-            inventory, storage=storage, days=days
-        )
-        return attainable[0][0], attainable[-1][1]
-
-    @classmethod
     def _monthly_reachable_intervals(
         cls,
         inventory: float,
         *,
-        storage: GasStorage,
+        capacity: float,
+        injection_bins: DailyBins,
+        withdrawal_bins: DailyBins,
         days: int,
     ) -> InventoryIntervals:
         """Return month-end inventory sets with no daily flow reversal."""
         if days <= 0:
             raise ValueError("Month must have a positive number of days.")
-        if not isfinite(inventory) or not 0 <= inventory <= storage.capacity:
+        if not isfinite(inventory) or not 0 <= inventory <= capacity:
             raise ValueError("Inventory must be between zero and capacity.")
         endpoints: list[tuple[float, float]] = []
-        for injection in (False, True):
+        for bins, injection in (
+            (withdrawal_bins, False),
+            (injection_bins, True),
+        ):
             current = ((inventory, inventory),)
-            bins = cls._bins(storage, injection=injection)
             for _ in range(days):
                 current = cls._daily_successors(
                     current,
                     bins=bins,
-                    capacity=storage.capacity,
+                    capacity=capacity,
                     injection=injection,
                 )
             endpoints.extend(current)
@@ -303,12 +298,7 @@ class FeasibleSchedule:
         zero is reachable after month ``month``. Reuse the same storage and
         calendar that were passed to ``precompute_reachable_inventories``.
         """
-        if not days_per_month or any(
-            not isinstance(days, int) or days <= 0 for days in days_per_month
-        ):
-            raise ValueError("Each month must have a positive number of days.")
-        if not isfinite(storage.capacity) or storage.capacity <= 0:
-            raise ValueError("Storage capacity must be positive and finite.")
+        cls._validate_calendar_and_capacity(storage.capacity, days_per_month)
         horizon = len(days_per_month)
         if len(reachable_inventories) != horizon + 1:
             raise ValueError(
@@ -328,10 +318,15 @@ class FeasibleSchedule:
         if not isfinite(inventory) or not 0 <= inventory <= storage.capacity:
             raise ValueError("Inventory must be between zero and capacity.")
 
+        injection_bins, withdrawal_bins = cls._directional_bins(
+            storage.capacity, cls._configuration(storage)
+        )
         for month in range(current_step, horizon):
             attainable = cls._monthly_reachable_intervals(
                 inventory,
-                storage=storage,
+                capacity=storage.capacity,
+                injection_bins=injection_bins,
+                withdrawal_bins=withdrawal_bins,
                 days=days_per_month[month],
             )
             minimum, maximum = attainable[0][0], attainable[-1][1]
