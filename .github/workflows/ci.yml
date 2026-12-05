@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
 
 jobs:
@@ -15,7 +15,7 @@ jobs:
         with:
           enable-cache: true
 
-      - run: uv sync
+      - run: uv sync --extra render
 
       - name: Ruff lint
         run: uv run ruff check .
@@ -27,4 +27,4 @@ jobs:
         run: uv run ty check
 
       - name: Pytest
-        run: uv run pytest
+        run: uv run python -m pytest

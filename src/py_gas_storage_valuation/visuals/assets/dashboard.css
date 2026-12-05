@@ -1,0 +1,25 @@
+body { background: #f3f6fa; color: #182a39; font-family: system-ui, sans-serif; margin: 0; }
+main { max-width: 1440px; margin: auto; padding: 1.2rem; }
+header { margin-bottom: 1.3rem; }
+h1 { color: #182a55; margin-bottom: 0.3rem; }
+h2 { font-size: 1.2rem; }
+.controls { display: flex; align-items: center; flex-wrap: wrap; gap: 0.8rem; margin-bottom: 1rem; }
+.controls > :first-child { min-width: 300px; flex-grow: 1; }
+button { padding: 0.55rem 0.9rem; border: 1px solid #9faab5; border-radius: 0.35rem; background: white; cursor: pointer; }
+button:disabled { opacity: 0.5; cursor: default; }
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.8rem; }
+.card { background: white; border-radius: 0.45rem; margin: 0.7rem 0; padding: 0.9rem; box-shadow: 0 1px 5px #182a5514; min-width: 0; }
+.ledger-scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; min-width: 540px; }
+th, td { padding: 0.6rem; border-bottom: 1px solid #e0e5eb; text-align: right; white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+.signed-positive { color: #15714a; font-weight: 700; }
+.signed-negative { color: #bd403b; font-weight: 700; }
+.signed-neutral { color: #697787; }
+.decision-metrics { display: flex; flex-wrap: wrap; gap: 0.7rem; }
+.decision-metric { background: #f3f6fa; border-left: 3px solid #627897; border-radius: 0.2rem; padding: 0.65rem 0.9rem; min-width: 180px; }
+.decision-metric small { color: #495c6e; display: block; margin-bottom: 0.25rem; }
+.decision-metric strong { display: block; font-size: 1.15rem; }
+.decision-reason { color: #182a55; font-weight: 600; }
+.decision-method { color: #495c6e; line-height: 1.55; margin-bottom: 0; }
+@media (max-width: 760px) { .grid { grid-template-columns: 1fr; } main { padding: 0.55rem; } .controls > :first-child { min-width: 100%; } }

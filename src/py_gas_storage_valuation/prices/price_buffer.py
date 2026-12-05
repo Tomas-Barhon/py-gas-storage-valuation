@@ -17,7 +17,7 @@ class ForwardCurvePathBuffer:
         self.buffer_size = buffer_size
         self.prefetch_threshold = prefetch_threshold
 
-        self._paths = np.empty((0, 12, 12), dtype=np.float32)
+        self._paths: np.ndarray | None = None
         self._position = 0
 
         self._refill()
@@ -26,17 +26,20 @@ class ForwardCurvePathBuffer:
         new_paths = self.simulator.batch_simulate_forward(self.buffer_size)
 
         # concat the new paths with the remaining paths in the buffer
-        self._paths = np.concatenate(
-            [self._paths[self._position :], new_paths],
-            axis=0,
-        )
+        if self._paths is None:
+            self._paths = new_paths
+        else:
+            self._paths = np.concatenate(
+                [self._paths[self._position :], new_paths], axis=0
+            )
 
         self._position = 0
 
-    def get_path(self):
+    def get_path(self) -> np.ndarray:
         if self.remaining < self.buffer_size * self.prefetch_threshold:
             self._refill()
 
+        assert self._paths is not None
         path = self._paths[self._position]
         self._position += 1
 
@@ -47,6 +50,7 @@ class ForwardCurvePathBuffer:
         if self.remaining < batch_size:
             self._refill()
 
+        assert self._paths is not None
         batch = self._paths[self._position : self._position + batch_size]
         self._position += batch_size
 
@@ -54,4 +58,4 @@ class ForwardCurvePathBuffer:
 
     @property
     def remaining(self):
-        return len(self._paths) - self._position
+        return 0 if self._paths is None else len(self._paths) - self._position
