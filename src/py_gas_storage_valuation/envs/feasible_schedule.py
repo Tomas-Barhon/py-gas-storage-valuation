@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 from math import isfinite, nextafter
-from typing import Self
+from typing import Literal, Self
 
 import numpy as np
 
@@ -14,6 +14,7 @@ from py_gas_storage_valuation.data.storage import GasStorage
 type InventoryIntervals = tuple[tuple[float, float], ...]
 type ReachableInventories = tuple[InventoryIntervals, ...]
 type DailyBins = tuple[tuple[float, float, float], ...]
+type DecoderBackend = Literal["python", "numba"]
 type RightsConfiguration = tuple[
     float,
     float,
@@ -25,6 +26,40 @@ type RightsConfiguration = tuple[
 
 # April through March in a non-leap storage year; override for leap years.
 DEFAULT_MONTH_DAYS = (30, 31, 30, 31, 31, 30, 31, 30, 31, 31, 28, 31)
+
+
+def _validate_backend(backend: str) -> None:
+    if backend not in ("python", "numba"):
+        raise ValueError(f"Unknown schedule decoder backend: {backend!r}.")
+
+
+@lru_cache(maxsize=32)
+def _packed_intervals(
+    reachable: ReachableInventories,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Share immutable Numba input arrays across repeated monthly decisions."""
+    widest = max(1, *(len(intervals) for intervals in reachable))
+    packed = np.zeros((len(reachable), widest, 2), dtype=np.float64)
+    counts = np.asarray(
+        [len(intervals) for intervals in reachable], dtype=np.int64
+    )
+    for month, intervals in enumerate(reachable):
+        if intervals:
+            packed[month, : len(intervals)] = intervals
+    packed.flags.writeable = False
+    counts.flags.writeable = False
+    return packed, counts
+
+
+@lru_cache(maxsize=32)
+def _numeric_bins(bins: DailyBins) -> np.ndarray:
+    values = np.asarray(bins, dtype=np.float64)
+    values.flags.writeable = False
+    return values
+
+
+def _as_intervals(array: np.ndarray) -> InventoryIntervals:
+    return tuple((float(lower), float(upper)) for lower, upper in array)
 
 
 def _merge_intervals(
@@ -96,6 +131,8 @@ class FeasibleSchedule:
         cls,
         storage: GasStorage,
         days_per_month: tuple[int, ...] = DEFAULT_MONTH_DAYS,
+        *,
+        backend: DecoderBackend = "python",
     ) -> ReachableInventories:
         """Return year-end-emptyable inventories at each month boundary.
 
@@ -104,6 +141,13 @@ class FeasibleSchedule:
         a cached result across environments in the same process.
         """
         cls._validate_calendar_and_capacity(storage.capacity, days_per_month)
+        _validate_backend(backend)
+        if backend == "numba":
+            return cls._cached_reachable_inventories_numba(
+                float(storage.capacity),
+                cls._configuration(storage),
+                tuple(days_per_month),
+            )
         return cls._cached_reachable_inventories(
             float(storage.capacity),
             cls._configuration(storage),
@@ -132,6 +176,28 @@ class FeasibleSchedule:
                 days=days_per_month[month],
             )
         return tuple(reachable)
+
+    @staticmethod
+    @lru_cache(maxsize=32)
+    def _cached_reachable_inventories_numba(
+        capacity: float,
+        configuration: RightsConfiguration,
+        days_per_month: tuple[int, ...],
+    ) -> ReachableInventories:
+        from py_gas_storage_valuation.envs._numba_schedule import backward_sets
+
+        injection_bins, withdrawal_bins = FeasibleSchedule._directional_bins(
+            capacity, configuration
+        )
+        packed, counts = backward_sets(
+            _numeric_bins(injection_bins),
+            _numeric_bins(withdrawal_bins),
+            np.asarray(days_per_month, dtype=np.int64),
+        )
+        return tuple(
+            _as_intervals(packed[month, : counts[month]])
+            for month in range(len(counts))
+        )
 
     @staticmethod
     def _bins(
@@ -254,12 +320,30 @@ class FeasibleSchedule:
         withdrawal_bins: DailyBins,
         days: int,
         directions: dict[str, InventoryIntervals] | None = None,
+        backend: DecoderBackend = "python",
     ) -> InventoryIntervals:
         """Return month-end inventory sets with no daily flow reversal."""
+        _validate_backend(backend)
         if days <= 0:
             raise ValueError("Month must have a positive number of days.")
         if not isfinite(inventory) or not 0 <= inventory <= capacity:
             raise ValueError("Inventory must be between zero and capacity.")
+        if backend == "numba":
+            from py_gas_storage_valuation.envs._numba_schedule import (
+                month_successors,
+            )
+
+            attainable, injection, withdrawal = month_successors(
+                inventory,
+                capacity,
+                _numeric_bins(injection_bins),
+                _numeric_bins(withdrawal_bins),
+                days,
+            )
+            if directions is not None:
+                directions["injection"] = _as_intervals(injection)
+                directions["withdrawal"] = _as_intervals(withdrawal)
+            return _as_intervals(attainable)
         endpoints: list[tuple[float, float]] = []
         for bins, injection in (
             (withdrawal_bins, False),
@@ -267,12 +351,15 @@ class FeasibleSchedule:
         ):
             current = ((inventory, inventory),)
             for _ in range(days):
-                current = cls._daily_successors(
+                following = cls._daily_successors(
                     current,
                     bins=bins,
                     capacity=capacity,
                     injection=injection,
                 )
+                if following == current:
+                    break  # A fixed-point interval stays fixed for the month.
+                current = following
             if directions is not None:
                 directions["injection" if injection else "withdrawal"] = (
                     current
@@ -312,6 +399,7 @@ class FeasibleSchedule:
         reachable_inventories: ReachableInventories,
         days_per_month: tuple[int, ...] = DEFAULT_MONTH_DAYS,
         diagnostics: bool = False,
+        backend: DecoderBackend = "python",
     ) -> Self:
         """Decode remaining-month multipliers without mutating ``storage``.
 
@@ -320,6 +408,7 @@ class FeasibleSchedule:
         calendar that were passed to ``precompute_reachable_inventories``.
         """
         cls._validate_calendar_and_capacity(storage.capacity, days_per_month)
+        _validate_backend(backend)
         horizon = len(days_per_month)
         if len(reachable_inventories) != horizon + 1:
             raise ValueError(
@@ -343,6 +432,51 @@ class FeasibleSchedule:
         injection_bins, withdrawal_bins = cls._directional_bins(
             storage.capacity, cls._configuration(storage)
         )
+        if backend == "numba":
+            from py_gas_storage_valuation.envs._numba_schedule import decode
+
+            reachable, counts = _packed_intervals(reachable_inventories)
+            (
+                flows,
+                before,
+                requested,
+                selected,
+                attainable,
+                injection,
+                withdrawal,
+            ) = decode(
+                action,
+                inventory,
+                storage.capacity,
+                _numeric_bins(injection_bins),
+                _numeric_bins(withdrawal_bins),
+                np.asarray(days_per_month, dtype=np.int64),
+                reachable,
+                counts,
+                current_step,
+            )
+            if diagnostics:
+                attainable_intervals = _as_intervals(attainable)
+                terminal = reachable_inventories[current_step + 1]
+                feasible = _merge_intervals(
+                    [
+                        (max(a, c), min(b, d))
+                        for a, b in attainable_intervals
+                        for c, d in terminal
+                        if max(a, c) <= min(b, d)
+                    ]
+                )
+                decision = ScheduleDecision(
+                    inventory_before=before,
+                    requested_inventory=requested,
+                    selected_inventory=selected,
+                    injection_attainable=_as_intervals(injection),
+                    withdrawal_attainable=_as_intervals(withdrawal),
+                    attainable=attainable_intervals,
+                    terminal_reachable=terminal,
+                    feasible=feasible,
+                )
+            return cls(flows=flows, decision=decision)
         for month in range(current_step, horizon):
             directions: dict[str, InventoryIntervals] | None = (
                 {} if diagnostics and month == current_step else None

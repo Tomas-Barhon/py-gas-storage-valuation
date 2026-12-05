@@ -31,6 +31,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument(
+        "--decoder-backend", choices=("numba", "python"), default="numba"
+    )
+    parser.add_argument(
         "--no-wait",
         action="store_true",
         help="Exit after the last episode instead of waiting for Enter.",
@@ -52,6 +55,7 @@ def main(argv: list[str] | None = None) -> None:
         render_mode="human",
         dashboard_host=args.host,
         dashboard_port=args.port,
+        decoder_backend=args.decoder_backend,
     )
     try:
         for episode in range(args.episodes):
