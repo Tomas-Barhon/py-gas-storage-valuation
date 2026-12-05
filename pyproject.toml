@@ -16,11 +16,18 @@ dependencies = [
   "pandas>=3.0.2",
   "polars>=1.40.1",
   "pyarrow>=25.0.1",
+  "pyyaml>=6.0.3",
   "rich>=15.0.0",
   "sb3-contrib>=2.9.0",
   "seaborn>=0.13.2",
   "stable-baselines3>=2.9.0",
   "tensorboard>=2.21.0",
+]
+
+[project.optional-dependencies]
+render = [
+    "dash>=4.5.2",
+    "plotly>=7.2.0",
 ]
 
 [dependency-groups]

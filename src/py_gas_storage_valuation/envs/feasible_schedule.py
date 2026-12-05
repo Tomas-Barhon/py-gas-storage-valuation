@@ -41,6 +41,20 @@ def _merge_intervals(
 
 
 @dataclass(frozen=True, slots=True)
+class ScheduleDecision:
+    """The current month's inventory request and its feasible projection."""
+
+    inventory_before: float
+    requested_inventory: float
+    selected_inventory: float
+    injection_attainable: InventoryIntervals
+    withdrawal_attainable: InventoryIntervals
+    attainable: InventoryIntervals
+    terminal_reachable: InventoryIntervals
+    feasible: InventoryIntervals
+
+
+@dataclass(frozen=True, slots=True)
 class FeasibleSchedule:
     """Physical flows in MWh, indexed by absolute delivery month.
 
@@ -50,6 +64,7 @@ class FeasibleSchedule:
     """
 
     flows: np.ndarray
+    decision: ScheduleDecision | None = None
 
     @staticmethod
     def _configuration(storage: GasStorage) -> RightsConfiguration:
@@ -238,6 +253,7 @@ class FeasibleSchedule:
         injection_bins: DailyBins,
         withdrawal_bins: DailyBins,
         days: int,
+        directions: dict[str, InventoryIntervals] | None = None,
     ) -> InventoryIntervals:
         """Return month-end inventory sets with no daily flow reversal."""
         if days <= 0:
@@ -256,6 +272,10 @@ class FeasibleSchedule:
                     bins=bins,
                     capacity=capacity,
                     injection=injection,
+                )
+            if directions is not None:
+                directions["injection" if injection else "withdrawal"] = (
+                    current
                 )
             endpoints.extend(current)
         return _merge_intervals(endpoints)
@@ -291,6 +311,7 @@ class FeasibleSchedule:
         current_step: int,
         reachable_inventories: ReachableInventories,
         days_per_month: tuple[int, ...] = DEFAULT_MONTH_DAYS,
+        diagnostics: bool = False,
     ) -> Self:
         """Decode remaining-month multipliers without mutating ``storage``.
 
@@ -314,6 +335,7 @@ class FeasibleSchedule:
             )
 
         flows = np.zeros(horizon, dtype=np.float64)
+        decision = None
         inventory = float(storage._current_inventory)
         if not isfinite(inventory) or not 0 <= inventory <= storage.capacity:
             raise ValueError("Inventory must be between zero and capacity.")
@@ -322,12 +344,16 @@ class FeasibleSchedule:
             storage.capacity, cls._configuration(storage)
         )
         for month in range(current_step, horizon):
+            directions: dict[str, InventoryIntervals] | None = (
+                {} if diagnostics and month == current_step else None
+            )
             attainable = cls._monthly_reachable_intervals(
                 inventory,
                 capacity=storage.capacity,
                 injection_bins=injection_bins,
                 withdrawal_bins=withdrawal_bins,
                 days=days_per_month[month],
+                directions=directions,
             )
             minimum, maximum = attainable[0][0], attainable[-1][1]
             multiplier = float(action[month])
@@ -339,7 +365,27 @@ class FeasibleSchedule:
                 attainable=attainable,
                 reachable=reachable_inventories[month + 1],
             )
+            if diagnostics and month == current_step:
+                assert directions is not None
+                feasible = _merge_intervals(
+                    [
+                        (max(a, c), min(b, d))
+                        for a, b in attainable
+                        for c, d in reachable_inventories[month + 1]
+                        if max(a, c) <= min(b, d)
+                    ]
+                )
+                decision = ScheduleDecision(
+                    inventory_before=inventory,
+                    requested_inventory=inventory + proposed_flow,
+                    selected_inventory=next_inventory,
+                    injection_attainable=directions["injection"],
+                    withdrawal_attainable=directions["withdrawal"],
+                    attainable=attainable,
+                    terminal_reachable=reachable_inventories[month + 1],
+                    feasible=feasible,
+                )
             flows[month] = next_inventory - inventory
             inventory = next_inventory
 
-        return cls(flows=flows)
+        return cls(flows=flows, decision=decision)

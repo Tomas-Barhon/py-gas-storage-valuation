@@ -1,7 +1,8 @@
 """Contract tests for the futures-enabled gas storage environment.
 
-``price_buffer.get_path()`` returns one (12, 12) array.  At step t the current
-row's diagonal F[t, t] is the price for physical settlement in month t.  Only
+``price_buffer.get_path()`` returns a (12, 12) legacy path or a paired
+(12, 12, 2) observation/settlement path. At step t the settlement curve's
+diagonal F[t, t] prices physical delivery in month t. Only
 positions held since an earlier row earn mark-to-market on a price change;
 positions opened at the current quote cannot earn a past price movement.
 Entries before the diagonal are expired-price placeholders.
@@ -136,6 +137,28 @@ def test_held_contract_mtm_uses_current_diagonal_settlement_quote():
     assert second_info[PHYSICAL_CASH_FLOW] == pytest.approx(100.0 * 55.0)
     assert second_info[FUTURES_PNL] == pytest.approx(-100.0 * (55.0 - 60.0))
     assert second_reward == pytest.approx(6000.0)
+
+
+def test_paired_quotes_observe_close_then_settle_flows_and_hedges():
+    observed = _custom_two_month_path(second_quote=58.0)
+    settled = observed.copy()
+    settled[0, 0] = 42.0
+    settled[0, 1] = 61.0
+    settled[1, 1] = 53.0
+    env = _env([np.stack([observed, settled], axis=-1)])
+
+    first_observation, _ = env.reset()
+    assert first_observation[4] == pytest.approx(40.0)
+    assert first_observation[5] == pytest.approx(60.0)
+
+    next_observation, _, _, _, first_info = env.step(_action(1.0, -1.0))
+    assert first_info[PHYSICAL_CASH_FLOW] == pytest.approx(-4200.0)
+    assert first_info[FUTURES_PNL] == pytest.approx(0.0)
+    assert next_observation[5] == pytest.approx(58.0)
+
+    _, _, _, _, second_info = env.step(_action(1.0, -1.0))
+    assert second_info[PHYSICAL_CASH_FLOW] == pytest.approx(5300.0)
+    assert second_info[FUTURES_PNL] == pytest.approx(-100.0 * (53.0 - 61.0))
 
 
 def test_rebalancing_continuing_position_has_no_phantom_pnl():

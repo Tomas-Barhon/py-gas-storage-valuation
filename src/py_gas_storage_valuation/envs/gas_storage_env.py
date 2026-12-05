@@ -2,6 +2,7 @@
 
 import gymnasium as gym
 import numpy as np
+from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv
 
 from py_gas_storage_valuation.data.storage import GasStorage
@@ -27,7 +28,7 @@ def build_gas_storage_env(
             max_steps=max_episode_steps,
             max_episode_steps=max_episode_steps,
         )
-        return env
+        return Monitor(env)
 
     return _init
 
@@ -47,6 +48,8 @@ def dummy_vectorize_gas_storage_env(
 
 
 class GasStorageEnv(gym.Env):
+    metadata = {"render_modes": ["human"]}
+
     def __init__(
         self,
         gas_storage: GasStorage,
@@ -54,8 +57,26 @@ class GasStorageEnv(gym.Env):
         max_steps: int = 12,
         injection_costs: float = 0.0,
         withdrawal_costs: float = 0.0,
+        render_mode: str | None = None,
+        dashboard_host: str = "127.0.0.1",
+        dashboard_port: int = 0,
+        dashboard_retention: int = 2,
     ):
         super().__init__()
+        if render_mode not in (None, "human"):
+            raise ValueError(f"Unsupported render mode: {render_mode!r}")
+        self.render_mode = render_mode
+        self._dashboard = None
+        if render_mode == "human":
+            from py_gas_storage_valuation.visuals.dashboard import (
+                EpisodeDashboard,
+            )
+
+            self._dashboard = EpisodeDashboard(
+                host=dashboard_host,
+                port=dashboard_port,
+                retention=dashboard_retention,
+            )
         self._gas_storage = gas_storage
         self._current_step = 0
         self._max_steps = max_steps
@@ -108,19 +129,43 @@ class GasStorageEnv(gym.Env):
     def accumulated_pnl(self):
         return self._accumulated_pnl
 
+    @property
+    def dashboard_url(self) -> str | None:
+        return None if self._dashboard is None else self._dashboard.url
+
+    def render(self) -> None:
+        if self._dashboard is not None:
+            self._dashboard.render()
+
+    def close(self) -> None:
+        if self._dashboard is not None:
+            self._dashboard.close()
+
     def validate_forward_curve(self, forward_curve):
         if not isinstance(forward_curve, np.ndarray):
             raise ValueError("Forward curve must be a numpy array.")
-        if forward_curve.shape != (self._max_steps, self._max_steps):
+        if forward_curve.shape not in (
+            (self._max_steps, self._max_steps),
+            (self._max_steps, self._max_steps, 2),
+        ):
             error_message = (
-                "Forward curve must have shape "
-                f"({self._max_steps}, {self._max_steps}), "
+                "Forward curve must have shape (months, months) or "
+                "(months, months, 2), "
                 f"got {forward_curve.shape}."
             )
             raise ValueError(error_message)
 
         if not np.all(np.isfinite(forward_curve)):
             raise ValueError("Forward curve contains non-finite values.")
+
+    def _curve_at(self, step: int, *, settlement: bool = False) -> np.ndarray:
+        if self._forward_curve is None:
+            raise ValueError(
+                "Forward curve is not set. Call reset() before step()."
+            )
+        if self._forward_curve.ndim == 3:
+            return self._forward_curve[step, :, int(settlement)]
+        return self._forward_curve[step]
 
     def reset(self, *, seed=None, options=None):
         # the forward curve is passed during reset
@@ -149,6 +194,14 @@ class GasStorageEnv(gym.Env):
         self._accumulated_pnl = 0.0
 
         observation = self._concat_observation()
+        if self._dashboard is not None:
+            self._dashboard.start_episode(
+                opening_observation=observation,
+                capacity=self._gas_storage.capacity,
+                rights=self._gas_storage._operating_rights,
+                n_months=self._max_steps,
+                policy_label=(options or {}).get("policy_label"),
+            )
         return observation, {}
 
     def _evaluate_action_costs(self, schedule):
@@ -177,7 +230,7 @@ class GasStorageEnv(gym.Env):
         )
         if self._forward_curve is not None:
             if not terminated:
-                forward_curve = self._forward_curve[self._current_step]
+                forward_curve = self._curve_at(self._current_step)
             else:
                 forward_curve = np.zeros((self._max_steps,), dtype=np.float32)
 
@@ -205,10 +258,10 @@ class GasStorageEnv(gym.Env):
             raise ValueError(
                 "Forward curve is not set. Call reset() before step()."
             )
-        return (
-            -current_action
-            * self._forward_curve[self._current_step, self._current_step]
-        )
+        price = self._curve_at(self._current_step, settlement=True)[
+            self._current_step
+        ]
+        return -current_action * price
 
     def _calculate_futures_pnl_mtm(self):
         # handle first step here for cleaner api
@@ -217,10 +270,9 @@ class GasStorageEnv(gym.Env):
 
         if self._forward_curve is not None:
             # calc mtm changes in non expired futures
-            price_diffs = (
-                self._forward_curve[self._current_step]
-                - self._forward_curve[self._current_step - 1]
-            )
+            price_diffs = self._curve_at(
+                self._current_step, settlement=True
+            ) - self._curve_at(self._current_step - 1, settlement=True)
             futures_pnl = np.sum(
                 self._futures_positions[self._current_step :]
                 * price_diffs[self._current_step :]
@@ -240,15 +292,14 @@ class GasStorageEnv(gym.Env):
     def _decode_schedule(self, action):
         # decode the action into a feasible schedule
         # we will zero out passed time steps here
-        schedule = FeasibleSchedule.from_action(
+        return FeasibleSchedule.from_action(
             action,
             storage=self._gas_storage,
             current_step=self._current_step,
             reachable_inventories=self._reachable_inventories,
             days_per_month=self._days_per_month,
+            diagnostics=self._dashboard is not None,
         )
-        schedule = schedule.flows
-        return schedule
 
     def _settle_current_flows(self, schedule):
         phys_cash_flow = self._calculate_cash_flow(schedule)
@@ -278,8 +329,11 @@ class GasStorageEnv(gym.Env):
 
     def step(self, action):
         self.validate_action(action)
+        before = self._concat_observation() if self._dashboard else None
+        decision_index = self._current_step
         # settle money
-        schedule = self._decode_schedule(action)
+        decoded = self._decode_schedule(action)
+        schedule = decoded.flows
 
         phys_cf, costs, futures_pnl = self._settle_current_flows(schedule)
         self._gas_storage.apply_monthly_flow(schedule[self._current_step])
@@ -297,15 +351,34 @@ class GasStorageEnv(gym.Env):
         else:
             observation = self._concat_observation()
 
+        info = {
+            "phys_cf": phys_cf,
+            "costs": costs,
+            "futures_pnl": futures_pnl,
+            "schedule": schedule.copy(),
+        }
+        if self._dashboard is not None:
+            assert before is not None and decoded.decision is not None
+            self._dashboard.record_step(
+                observation_before=before,
+                observation_after=observation,
+                action=action,
+                decision=decoded.decision,
+                settlement_curve=self._curve_at(
+                    decision_index, settlement=True
+                ),
+                schedule=schedule,
+                physical_cash=phys_cf,
+                costs=costs,
+                futures_pnl=futures_pnl,
+                reward=float(reward[0]),
+                terminated=terminated,
+                truncated=False,
+            )
         return (
             observation,
             reward[0],
             terminated,
             False,
-            {
-                "phys_cf": phys_cf,
-                "costs": costs,
-                "futures_pnl": futures_pnl,
-                "schedule": schedule.copy(),
-            },
+            info,
         )
