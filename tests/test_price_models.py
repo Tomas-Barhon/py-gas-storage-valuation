@@ -166,3 +166,18 @@ def test_fixed_delivery_price_continues_across_month_roll():
 def test_uncalibrated_model_cannot_simulate():
     with pytest.raises(ValueError, match="not calibrated"):
         TwoFactorBaseModel().batch_simulate_forward(1)
+
+
+def test_restored_parameters_can_reproduce_seeded_paths():
+    params = {
+        "initial_mean": [40.0] * 12,
+        "initial_loadings": [[0.1, 0.2]] * 12,
+        "daily_log_mean": [0.0] * 12,
+        "daily_loadings": [[0.01, 0.02]] * 12,
+        "decision_gaps": [2] * 11,
+    }
+    first = TwoFactorBaseModel.from_calibrated_parameters(params, seed=42)
+    second = TwoFactorBaseModel.from_calibrated_parameters(params, seed=42)
+    np.testing.assert_array_equal(
+        first.batch_simulate_forward(3), second.batch_simulate_forward(3)
+    )

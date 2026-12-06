@@ -12,6 +12,7 @@ dependencies = [
   "ipykernel>=7.4.0",
   "matplot3dex>=0.1",
   "matplotlib>=3.10.9",
+  "numba>=0.64.0",
   "numpy>=2.4.4",
   "pandas>=3.0.2",
   "polars>=1.40.1",
@@ -22,6 +23,7 @@ dependencies = [
   "seaborn>=0.13.2",
   "stable-baselines3>=2.9.0",
   "tensorboard>=2.21.0",
+  "torch>=2.3.0",
 ]
 
 [project.optional-dependencies]

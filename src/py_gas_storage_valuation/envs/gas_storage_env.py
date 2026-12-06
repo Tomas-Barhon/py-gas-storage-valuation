@@ -8,7 +8,9 @@ from stable_baselines3.common.vec_env import DummyVecEnv
 from py_gas_storage_valuation.data.storage import GasStorage
 from py_gas_storage_valuation.envs.feasible_schedule import (
     DEFAULT_MONTH_DAYS,
+    DecoderBackend,
     FeasibleSchedule,
+    _validate_backend,
 )
 from py_gas_storage_valuation.prices.price_buffer import ForwardCurvePathBuffer
 
@@ -16,6 +18,8 @@ from py_gas_storage_valuation.prices.price_buffer import ForwardCurvePathBuffer
 def build_gas_storage_env(
     price_buffer: ForwardCurvePathBuffer,
     max_episode_steps: int,
+    *,
+    decoder_backend: DecoderBackend = "numba",
     **storage_kwargs,
 ):
     def _init():
@@ -27,6 +31,7 @@ def build_gas_storage_env(
             price_buffer=price_buffer,
             max_steps=max_episode_steps,
             max_episode_steps=max_episode_steps,
+            decoder_backend=decoder_backend,
         )
         return Monitor(env)
 
@@ -34,13 +39,20 @@ def build_gas_storage_env(
 
 
 def dummy_vectorize_gas_storage_env(
-    price_buffer: ForwardCurvePathBuffer, num_envs: int, **storage_kwargs
+    price_buffer: ForwardCurvePathBuffer,
+    num_envs: int,
+    *,
+    decoder_backend: DecoderBackend = "numba",
+    **storage_kwargs,
 ):
     """Vectorize the gas storage environment using DummyVecEnv."""
     return DummyVecEnv(
         [
             build_gas_storage_env(
-                price_buffer, max_episode_steps=12, **storage_kwargs
+                price_buffer,
+                max_episode_steps=12,
+                decoder_backend=decoder_backend,
+                **storage_kwargs,
             )
             for _ in range(num_envs)
         ]
@@ -61,8 +73,11 @@ class GasStorageEnv(gym.Env):
         dashboard_host: str = "127.0.0.1",
         dashboard_port: int = 0,
         dashboard_retention: int = 2,
+        decoder_backend: DecoderBackend = "numba",
     ):
         super().__init__()
+        _validate_backend(decoder_backend)
+        self.decoder_backend: DecoderBackend = decoder_backend
         if render_mode not in (None, "human"):
             raise ValueError(f"Unsupported render mode: {render_mode!r}")
         self.render_mode = render_mode
@@ -85,7 +100,9 @@ class GasStorageEnv(gym.Env):
             raise ValueError("max_steps exceeds the available month calendar.")
         self._reachable_inventories = (
             FeasibleSchedule.precompute_reachable_inventories(
-                gas_storage, self._days_per_month
+                gas_storage,
+                self._days_per_month,
+                backend=self.decoder_backend,
             )
         )
         self._injection_costs = injection_costs
@@ -184,7 +201,9 @@ class GasStorageEnv(gym.Env):
         )
         self._reachable_inventories = (
             FeasibleSchedule.precompute_reachable_inventories(
-                self._gas_storage, self._days_per_month
+                self._gas_storage,
+                self._days_per_month,
+                backend=self.decoder_backend,
             )
         )
 
@@ -299,6 +318,7 @@ class GasStorageEnv(gym.Env):
             reachable_inventories=self._reachable_inventories,
             days_per_month=self._days_per_month,
             diagnostics=self._dashboard is not None,
+            backend=self.decoder_backend,
         )
 
     def _settle_current_flows(self, schedule):

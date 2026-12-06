@@ -233,10 +233,12 @@ class TwoFactorBaseModel(BaseForwardSimulator):
         }
 
     @classmethod
-    def from_calibrated_parameters(cls, params: dict) -> "TwoFactorBaseModel":
+    def from_calibrated_parameters(
+        cls, params: dict, *, seed: int | None = None
+    ) -> "TwoFactorBaseModel":
         if not isinstance(params, dict) or not params:
             raise ValueError("Model parameters are not calibrated.")
-        instance = cls()
+        instance = cls(seed=seed)
         instance.params = params
         return instance
 

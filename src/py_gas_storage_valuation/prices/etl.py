@@ -12,16 +12,6 @@ def clean_raw_data(df: pl.DataFrame):
     # drop useless columns
     df = df.drop(["Area", "Cmdty", "ProductType", "Currency", "UOM"])
 
-    print(
-        len(df.select(["TrdDate", "Maturity", "ExpiryDate", "InstrumentISIN"]))
-    )
-    print(
-        sum(
-            df.select(
-                ["TrdDate", "Maturity", "ExpiryDate", "InstrumentISIN"]
-            ).is_duplicated()
-        )
-    )
     df = (
         df.sort("Tm")
         .unique(
