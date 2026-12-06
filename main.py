@@ -87,24 +87,24 @@ def evaluate_saved_policy(
 
 def main(argv: list[str] | None = None):
     parser = ArgumentParser(description="Train a gas-storage SAC agent.")
-    parser.add_argument("--timesteps", type=int, default=500_000)
-    parser.add_argument("--num-envs", type=int, default=128)
-    parser.add_argument("--buffer-size", type=int, default=10_000)
-    parser.add_argument("--eval-freq", type=int, default=2_000)
-    parser.add_argument("--eval-episodes", type=int, default=128)
+    parser.add_argument("--timesteps", type=int, default=3_000_000)
+    parser.add_argument("--num-envs", type=int, default=32)
+    parser.add_argument("--buffer-size", type=int, default=100_000)
+    parser.add_argument("--eval-freq", type=int, default=10_000)
+    parser.add_argument("--eval-episodes", type=int, default=500)
     parser.add_argument("--final-eval-episodes", type=int, default=10_000)
     parser.add_argument("--scale-observations", action="store_true")
     parser.add_argument("--scale-rewards", action="store_true")
     parser.add_argument(
         "--gradient-steps",
         type=int,
-        default=1,
+        default=2,
         help="SAC updates per vectorized step (collects num-envs samples).",
     )
     parser.add_argument(
         "--learning-starts",
         type=int,
-        default=100,
+        default=1000,
         help="Number of transitions collected before SAC starts learning.",
     )
     parser.add_argument(
@@ -194,6 +194,8 @@ def main(argv: list[str] | None = None):
             device=args.device,
             verbose=1,
             tensorboard_log=str(run_dir),
+            gamma=1,
+            learning_rate=1e-4,
         )
         agent.learn(
             total_timesteps=args.timesteps, callback=evaluation_callback
