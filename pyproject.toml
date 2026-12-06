@@ -58,3 +58,10 @@ testpaths = ["tests"]
 
 [tool.ty.src]
 exclude = ["**/*.ipynb"]
+
+# The Dash/Plotly renderer is optional in the default environment.
+[[tool.ty.overrides]]
+include = ["src/py_gas_storage_valuation/visuals/dashboard.py"]
+
+[tool.ty.overrides.rules]
+unresolved-import = "ignore"

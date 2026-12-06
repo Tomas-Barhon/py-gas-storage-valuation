@@ -8,7 +8,7 @@ from pathlib import Path
 from time import sleep
 
 import yaml
-from stable_baselines3 import SAC
+from stable_baselines3 import PPO, SAC
 
 from main import auction_storage_kwargs
 from py_gas_storage_valuation.data.storage import GasStorage
@@ -20,6 +20,7 @@ from py_gas_storage_valuation.prices.price_buffer import ForwardCurvePathBuffer
 def main(argv: list[str] | None = None) -> None:
     parser = ArgumentParser(description="Inspect a saved gas-storage policy.")
     parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("--algorithm", choices=("sac", "ppo"), default="ppo")
     parser.add_argument(
         "--parameters",
         type=Path,
@@ -44,7 +45,11 @@ def main(argv: list[str] | None = None) -> None:
     config = yaml.safe_load(args.parameters.read_text(encoding="utf-8"))
     if config["model"] != "two_factor":
         raise ValueError(f"Unknown forward model: {config['model']}")
-    policy = SAC.load(args.checkpoint)
+    policy = (
+        PPO.load(args.checkpoint, device="cpu")
+        if args.algorithm == "ppo"
+        else SAC.load(args.checkpoint, device="cpu")
+    )
     buffer = ForwardCurvePathBuffer(
         TwoFactorBaseModel.from_calibrated_parameters(config["parameters"]),
         buffer_size=args.buffer_size,

@@ -1,4 +1,4 @@
-"""Compare saved SAC and monthly rolling intrinsic on identical fresh paths."""
+"""Compare saved RL and monthly rolling intrinsic on identical fresh paths."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any, Protocol, cast
 
 import numpy as np
 import yaml
-from stable_baselines3 import SAC
+from stable_baselines3 import PPO, SAC
 
 from main import auction_storage_kwargs
 from py_gas_storage_valuation.agents.rolling_intrinsic import (
@@ -41,7 +41,7 @@ class _CurrentPath:
 
 def compare_paths(
     paths: ForwardCurvePathBuffer,
-    sac: MonthlyPolicy,
+    policy: MonthlyPolicy,
     intrinsic: MonthlyPolicy,
     storage_kwargs: dict,
     *,
@@ -50,7 +50,7 @@ def compare_paths(
     withdrawal_costs: float = 0.0,
     decoder_backend: DecoderBackend = "numba",
 ) -> np.ndarray:
-    """Return paired realized episode P&Ls (SAC, intrinsic) in EUR.
+    """Return paired realized episode P&Ls (policy, intrinsic) in EUR.
 
     Both environments get the same path; policies see only their own current
     observation. The environments perform the same monthly settlements,
@@ -80,13 +80,15 @@ def compare_paths(
         for episode in range(episodes):
             path = paths.get_path()
             first.path = second.path = path
-            for index, (env, policy) in enumerate(
-                zip(environments, (sac, intrinsic), strict=True)
+            for index, (env, acting_policy) in enumerate(
+                zip(environments, (policy, intrinsic), strict=True)
             ):
                 observation, _ = env.reset()
                 done = False
                 while not done:
-                    action, _ = policy.predict(observation, deterministic=True)
+                    action, _ = acting_policy.predict(
+                        observation, deterministic=True
+                    )
                     observation, _, terminated, truncated, _ = env.step(action)
                     done = terminated or truncated
                 results[episode, index] = env.accumulated_pnl
@@ -99,6 +101,8 @@ def compare_paths(
 def main(argv: list[str] | None = None) -> None:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("--algorithm", choices=("sac", "ppo"), default="ppo")
+    parser.add_argument("--seed", type=int)
     parser.add_argument(
         "--parameters",
         type=Path,
@@ -121,10 +125,16 @@ def main(argv: list[str] | None = None) -> None:
 
     storage_kwargs = auction_storage_kwargs()
     price_buffer = ForwardCurvePathBuffer(
-        TwoFactorBaseModel.from_calibrated_parameters(config["parameters"]),
+        TwoFactorBaseModel.from_calibrated_parameters(
+            config["parameters"], seed=args.seed
+        ),
         buffer_size=args.buffer_size,
     )
-    sac = SAC.load(args.checkpoint)
+    policy = (
+        SAC.load(args.checkpoint, device="cpu")
+        if args.algorithm == "sac"
+        else PPO.load(args.checkpoint, device="cpu")
+    )
     intrinsic = RollingIntrinsicAgent(
         GasStorage(**storage_kwargs),
         grid_points=args.grid_points,
@@ -135,7 +145,7 @@ def main(argv: list[str] | None = None) -> None:
     started = perf_counter()
     results = compare_paths(
         price_buffer,
-        sac,
+        policy,
         intrinsic,
         storage_kwargs,
         episodes=args.episodes,
@@ -150,12 +160,18 @@ def main(argv: list[str] | None = None) -> None:
         f"{args.grid_points} inventory grid points; "
         f"elapsed {perf_counter() - started:.1f} s"
     )
-    print(f"SAC: {per_mwh[:, 0].mean():.3f} EUR/MWh of capacity")
+    print(
+        f"{args.algorithm.upper()}: {per_mwh[:, 0].mean():.3f} "
+        "EUR/MWh of capacity"
+    )
     print(
         "Rolling intrinsic (grid approximation): "
         f"{per_mwh[:, 1].mean():.3f} EUR/MWh of capacity"
     )
-    print(f"Rolling intrinsic minus SAC: {difference.mean():+.3f} EUR/MWh")
+    print(
+        f"Rolling intrinsic minus {args.algorithm.upper()}: "
+        f"{difference.mean():+.3f} EUR/MWh"
+    )
     if args.episodes > 1:
         standard_error = difference.std(ddof=1) / np.sqrt(args.episodes)
         print(f"Paired standard error: {standard_error:.3f} EUR/MWh")

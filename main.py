@@ -1,12 +1,15 @@
-from argparse import ArgumentParser
+import math
+from argparse import ArgumentParser, BooleanOptionalAction
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import yaml
-from stable_baselines3 import SAC
+from stable_baselines3 import PPO, SAC
 from stable_baselines3.common.callbacks import EvalCallback
 from stable_baselines3.common.evaluation import evaluate_policy
+from stable_baselines3.common.logger import TensorBoardOutputFormat
 
 from py_gas_storage_valuation.agents.observation_scaling import (
     GasStorageObservationScaler,
@@ -34,6 +37,29 @@ AUCTION_STARTING_PRICE_CZK_PER_MWH_YEAR = 36.0
 EUR_CZK_ON_AUCTION_DATE = 24.357
 
 
+class CapacityNormalizedEvalCallback(EvalCallback):
+    """Log the evaluation P&L per MWh alongside SB3's raw-EUR reward."""
+
+    def __init__(self, *args: Any, capacity_mwh: float, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        if not math.isfinite(capacity_mwh) or capacity_mwh <= 0:
+            raise ValueError("Capacity must be positive and finite.")
+        self.capacity_mwh = capacity_mwh
+
+    def _on_step(self) -> bool:
+        continue_training = super()._on_step()
+        if self.eval_freq > 0 and self.n_calls % self.eval_freq == 0:
+            for output in self.logger.output_formats:
+                if isinstance(output, TensorBoardOutputFormat):
+                    output.writer.add_scalar(
+                        "eval/mean_reward_eur_per_mwh_capacity",
+                        self.last_mean_reward / self.capacity_mwh,
+                        self.num_timesteps,
+                    )
+                    output.writer.flush()
+        return continue_training
+
+
 def auction_storage_kwargs() -> dict:
     """The tender's firm daily rights, by fraction of working gas volume."""
     rights = StorageOperatingRights(
@@ -58,6 +84,8 @@ def evaluate_saved_policy(
     n_episodes: int,
     seed: int | None = None,
     decoder_backend: DecoderBackend = "numba",
+    algorithm: str = "ppo",
+    device: str = "auto",
 ) -> float:
     """Estimate the saved policy's P&L per MWh on independent paths."""
     final_buffer = ForwardCurvePathBuffer(
@@ -71,7 +99,12 @@ def evaluate_saved_policy(
         **storage_kwargs,
     )
     try:
-        best_model = SAC.load(checkpoint)
+        if algorithm == "sac":
+            best_model = SAC.load(checkpoint, device=device)
+        elif algorithm == "ppo":
+            best_model = PPO.load(checkpoint, device=device)
+        else:
+            raise ValueError(f"Unknown training algorithm: {algorithm}")
         mean_reward, _ = evaluate_policy(
             best_model,
             final_env,
@@ -86,15 +119,22 @@ def evaluate_saved_policy(
 
 
 def main(argv: list[str] | None = None):
-    parser = ArgumentParser(description="Train a gas-storage SAC agent.")
+    parser = ArgumentParser(description="Train a gas-storage RL agent.")
+    parser.add_argument("--algorithm", choices=("sac", "ppo"), default="ppo")
     parser.add_argument("--timesteps", type=int, default=3_000_000)
     parser.add_argument("--num-envs", type=int, default=32)
     parser.add_argument("--buffer-size", type=int, default=100_000)
     parser.add_argument("--eval-freq", type=int, default=10_000)
     parser.add_argument("--eval-episodes", type=int, default=500)
     parser.add_argument("--final-eval-episodes", type=int, default=10_000)
-    parser.add_argument("--scale-observations", action="store_true")
-    parser.add_argument("--scale-rewards", action="store_true")
+    parser.add_argument(
+        "--scale-observations", action=BooleanOptionalAction, default=None
+    )
+    parser.add_argument(
+        "--scale-rewards", action=BooleanOptionalAction, default=None
+    )
+    parser.add_argument("--learning-rate", type=float)
+    parser.add_argument("--gamma", type=float, default=1.0)
     parser.add_argument(
         "--gradient-steps",
         type=int,
@@ -107,20 +147,45 @@ def main(argv: list[str] | None = None):
         default=1000,
         help="Number of transitions collected before SAC starts learning.",
     )
-    parser.add_argument(
-        "--device", choices=("auto", "cpu", "cuda"), default="auto"
-    )
+    parser.add_argument("--ppo-n-steps", type=int, default=24)
+    parser.add_argument("--ppo-ent-coef", type=float, default=0.01)
+    parser.add_argument("--ppo-batch-size", type=int, default=256)
+    parser.add_argument("--ppo-n-epochs", type=int, default=10)
+    parser.add_argument("--run-dir", type=Path)
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"))
     parser.add_argument("--seed", type=int)
     parser.add_argument(
         "--decoder-backend", choices=("numba", "python"), default="numba"
     )
     args = parser.parse_args(argv)
+    if args.learning_rate is None:
+        args.learning_rate = 3e-4 if args.algorithm == "ppo" else 1e-4
+    if args.scale_observations is None:
+        args.scale_observations = args.algorithm == "ppo"
+    if args.scale_rewards is None:
+        args.scale_rewards = args.algorithm == "ppo"
+    if args.device is None:
+        args.device = "cpu" if args.algorithm == "ppo" else "auto"
     if args.final_eval_episodes <= 0:
         parser.error("--final-eval-episodes must be positive")
     if args.gradient_steps <= 0:
         parser.error("--gradient-steps must be positive")
     if args.learning_starts < 0:
         parser.error("--learning-starts must be nonnegative")
+    if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
+        parser.error("--learning-rate must be positive and finite")
+    if not math.isfinite(args.gamma) or not 0 < args.gamma <= 1:
+        parser.error("--gamma must be in (0, 1]")
+    if args.num_envs <= 0 or args.buffer_size <= 0:
+        parser.error("--num-envs and --buffer-size must be positive")
+    if (
+        args.ppo_n_steps < 2
+        or not math.isfinite(args.ppo_ent_coef)
+        or args.ppo_ent_coef < 0
+    ):
+        parser.error("PPO steps must be >= 2 and entropy coefficient >= 0")
+    if args.ppo_batch_size < 2 or args.ppo_n_epochs < 1:
+        parser.error("PPO batch size must be >= 2 and epochs must be positive")
 
     config = yaml.safe_load(
         Path("configs/forward_model_params.yaml").read_text(encoding="utf-8")
@@ -170,11 +235,14 @@ def main(argv: list[str] | None = None):
                 "reference_price_eur_per_mwh": reference_price,
             },
         }
-    run_dir = Path("run_logs/sac_gas_storage") / datetime.now().strftime(
-        "%Y%m%d-%H%M%S-%f"
+    run_dir = args.run_dir or (
+        Path("run_logs")
+        / f"{args.algorithm}_gas_storage"
+        / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     )
-    evaluation_callback = EvalCallback(
+    evaluation_callback = CapacityNormalizedEvalCallback(
         evaluation_env,
+        capacity_mwh=storage_kwargs["_capacity"],
         best_model_save_path=str(run_dir),
         log_path=str(run_dir),
         eval_freq=max(min(args.eval_freq, args.timesteps) // args.num_envs, 1),
@@ -183,27 +251,46 @@ def main(argv: list[str] | None = None):
         verbose=1,
     )
 
-    with Timer("Training SAC agent"):
-        agent = SAC(
-            "MlpPolicy",
-            vectorized_env,
-            policy_kwargs=policy_kwargs,
-            seed=args.seed,
-            gradient_steps=args.gradient_steps,
-            learning_starts=args.learning_starts,
-            device=args.device,
-            verbose=1,
-            tensorboard_log=str(run_dir),
-            gamma=1,
-            learning_rate=1e-4,
-        )
+    with Timer(f"Training {args.algorithm.upper()} agent"):
+        if args.algorithm == "sac":
+            agent = SAC(
+                "MlpPolicy",
+                vectorized_env,
+                policy_kwargs=policy_kwargs,
+                seed=args.seed,
+                gradient_steps=args.gradient_steps,
+                learning_starts=args.learning_starts,
+                device=args.device,
+                verbose=1,
+                tensorboard_log=str(run_dir),
+                gamma=args.gamma,
+                learning_rate=args.learning_rate,
+            )
+        else:
+            agent = PPO(
+                "MlpPolicy",
+                vectorized_env,
+                policy_kwargs=policy_kwargs,
+                seed=args.seed,
+                n_steps=args.ppo_n_steps,
+                batch_size=min(
+                    args.ppo_batch_size, args.ppo_n_steps * args.num_envs
+                ),
+                n_epochs=args.ppo_n_epochs,
+                ent_coef=args.ppo_ent_coef,
+                device=args.device,
+                verbose=1,
+                tensorboard_log=str(run_dir),
+                gamma=args.gamma,
+                learning_rate=args.learning_rate,
+            )
         agent.learn(
             total_timesteps=args.timesteps, callback=evaluation_callback
         )
     checkpoint = run_dir / "best_model.zip"
     print(f"Best evaluation checkpoint: {checkpoint}")
 
-    with Timer("Final evaluation of best SAC agent"):
+    with Timer(f"Final evaluation of best {args.algorithm.upper()} agent"):
         value_per_mwh = evaluate_saved_policy(
             checkpoint,
             config["parameters"],
@@ -212,6 +299,8 @@ def main(argv: list[str] | None = None):
             n_episodes=args.final_eval_episodes,
             seed=None if args.seed is None else args.seed + 2,
             decoder_backend=args.decoder_backend,
+            algorithm=args.algorithm,
+            device=args.device,
         )
     # TODO: later remove this just for testing
     print(
